@@ -1,88 +1,163 @@
+# frontend.py
+
 import streamlit as st
-# 用于发送HTTP请求调用后端
 import requests
 
-# 1. 设置页面标题
-st.set_page_config(page_title="简单 RAG 问答")
-# 页面顶部显示大标题
-st.title("🤖 简单 RAG 问答系统")
+# ===== 页面配置 =====
+st.set_page_config(
+    page_title="RAG 智能问答系统",
+    page_icon="🤖",
+    layout="wide"
+)
 
-# 2. 后端地址
-BACKEND_URL = "http://localhost:8001/ask"
+# ===== 后端地址 =====
+BACKEND_URL = "http://localhost:8001"
 
-"""
-Streamlit每次交互都会从头到尾运行整个脚本,所有变量都会重置
-用session_state可以保存"记忆"
-
-with是上下文管理器,自动管理资源的获取和释放
-不加with无法进入容器内
-"""
-# 3. 初始化聊天历史（存在 st.session_state 里）
+# ===== 初始化 session_state =====
 if "messages" not in st.session_state:
-    # session_state用于保存数据
     st.session_state.messages = []
 
-# 4. 显示所有历史消息
+if "session_id" not in st.session_state:
+    st.session_state.session_id = None
+
+if "current_knowledge" not in st.session_state:
+    st.session_state.current_knowledge = "默认知识库 (knowledge.txt)"
+
+# ==========================================
+# 侧边栏：PDF 上传 + 知识库管理
+# ==========================================
+with st.sidebar:
+    st.title("📚 知识库管理")
+
+    # --- 显示当前知识库 ---
+    st.subheader("📄 当前知识库")
+    st.info(f"正在使用: **{st.session_state.current_knowledge}**")
+
+    st.divider()
+
+    # --- PDF 上传区域 ---
+    st.subheader("📤 上传 PDF")
+
+    uploaded_file = st.file_uploader(
+        "选择 PDF 文件",
+        type=["pdf"],
+        help="上传后，系统将基于该 PDF 内容回答问题"
+    )
+
+    if uploaded_file is not None:
+        # 显示文件信息
+        st.write(f"📄 文件名: {uploaded_file.name}")
+        st.write(f"📏 文件大小: {uploaded_file.size / 1024:.1f} KB")
+
+        # 上传按钮
+        if st.button("🚀 上传并激活", type="primary"):
+            with st.spinner("正在上传和处理 PDF..."):
+                try:
+                    # 构造 multipart/form-data 请求
+                    files = {
+                        "file": (uploaded_file.name, uploaded_file.getvalue(), "application/pdf")
+                    }
+
+                    response = requests.post(
+                        f"{BACKEND_URL}/upload_pdf",
+                        files=files
+                    )
+
+                    if response.status_code == 200:
+                        result = response.json()
+                        if result["status"] == "success":
+                            # 保存 session_id 到 session_state
+                            st.session_state.session_id = result["session_id"]
+                            st.session_state.current_knowledge = f"📄 {result['filename']} (共 {result['chunk_count']} 个文本块)"
+                            st.success(f"✅ 知识库已更新！")
+                            st.rerun()
+                        else:
+                            st.error(f"❌ 上传失败: {result['message']}")
+                    else:
+                        st.error(f"❌ 后端错误: {response.status_code}")
+                except requests.exceptions.ConnectionError:
+                    st.error("❌ 无法连接到后端，请确保后端服务已启动")
+                except Exception as e:
+                    st.error(f"❌ 发生错误: {str(e)}")
+
+    st.divider()
+
+    # --- 重置默认知识库 ---
+    if st.button("🔄 恢复默认知识库"):
+        st.session_state.session_id = None
+        st.session_state.current_knowledge = "默认知识库 (knowledge.txt)"
+        st.success("✅ 已恢复到默认知识库")
+        st.rerun()
+
+    # --- 清空对话 ---
+    if st.button("🗑️ 清空对话历史"):
+        st.session_state.messages = []
+        st.rerun()
+
+# ==========================================
+# 主区域：对话界面
+# ==========================================
+st.title("🤖 RAG 智能问答系统")
+st.caption("基于 DeepSeek + 向量检索的智能问答")
+
+# 显示所有历史消息
 for msg in st.session_state.messages:
-    # 根据消息(对话历史)中的角色创建聊天气泡
     with st.chat_message(msg["role"]):
-        # 在气泡中显示消息内容
         st.write(msg["content"])
 
-
-# 5. 输入框（底部）
-# :=表示海象运算符,同时赋值并且判断,如果prompt为空则执行,否则返回None
+# ===== 输入框（底部） =====
 if prompt := st.chat_input("请输入你的问题..."):
-    # 5a. 显示用户消息
-    # 这里已经确定是用户提问
+    # 1. 显示用户消息
     with st.chat_message("user"):
         st.write(prompt)
-    # 给对话历史(状态变量messages添加历史)
     st.session_state.messages.append({"role": "user", "content": prompt})
-    
-    # 5b. 调用后端 API
-    # 创建一个助手风格的气泡
+
+    # 2. 调用后端 API（流式）
     with st.chat_message("assistant"):
-        # 显示一个加载动画,当执行里面的代码时会出现加载标志,with执行完毕后加载动画消失
-        with st.spinner("正在思考..."):
-            try:
-                # 向后端发送一个post请求,(后端地址,请求体式json格式)
-                response = requests.post(
-                    "http://localhost:8001/ask_stream",
-                    json={"text": prompt,
-                          # 发送请求的时候将对话历史也传给后端
-                          "chat_history":st.session_state.messages
-                    },
-                    stream=True     # 开启流式接受
-                )
-                # 成功状态码为200
-                if response.status_code == 200:
-                    # 从json中提取回答
-                    # 创建空白占位符,可以往里面放内容,如果没有占位符每次write的时候都另起一行
-                    placeholder = st.empty()
-                    full_answer = ""
-                    # iter_content表示流式读取响应内容
-                    # chunk_size=None表示响应的块大小由服务器决定
-                    # chunk是bytes类型，需要自动解码,注:stream响应将字符串编码成比特的形式
-                    for chunk in response.iter_content(chunk_size=None,decode_unicode=True):
-                        if chunk:
-                            full_answer += chunk
-                            # 每次都会覆盖掉原来的文本
-                            placeholder.write(full_answer + "▌")
+        placeholder = st.empty()
+        full_answer = ""
 
-                    # 移除光标,渲染markdown格式的文本
-                    placeholder.markdown(full_answer)
+        try:
+            # 发送请求（带流式）
+            response = requests.post(
+                f"{BACKEND_URL}/ask_stream",
+                json={
+                    "text": prompt,
+                    "history": st.session_state.messages,
+                    "session_id": st.session_state.session_id
+                },
+                stream=True
+            )
 
-                    # 将回答加入到对话历史中
-                    st.session_state.messages.append({"role": "assistant", "content": full_answer})
-                else:
-                    # 其他的情况返回错误的状态码
-                    st.error(f"后端错误: {response.status_code}")
-            # 其他未知错误情况，如：后端没启动，网络不通
-            except Exception as e:
-                st.error(f"连接后端失败: {e}")
+            if response.status_code == 200:
+                # 逐块接收并显示
+                for chunk in response.iter_content(chunk_size=None, decode_unicode=True):
+                    if chunk:
+                        full_answer += chunk
+                        # 实时更新显示（带光标效果）
+                        placeholder.markdown(full_answer + "▌")
 
-# 清空历史
-if st.button("🗑️ 清空对话"):
-    st.session_state.messages = []
-    st.rerun()
+                # 最终显示（移除光标）
+                placeholder.markdown(full_answer)
+
+                # 保存到历史
+                st.session_state.messages.append({"role": "assistant", "content": full_answer})
+
+            else:
+                st.error(f"❌ 后端错误: {response.status_code}")
+                try:
+                    error_detail = response.json()
+                    st.error(f"❌ 请求失败 (HTTP {response.status_code})")
+                    # 展开显示具体错误
+                    if "detail" in error_detail:
+                        for err in error_detail["detail"]:
+                            st.warning(f"📍 字段 `{'.'.join(err['loc'])}`: {err['msg']}")
+                    else:
+                        st.error(f"错误详情: {error_detail}")
+                except:
+                    st.error(f"❌ 错误: {response.text}")
+
+        except requests.exceptions.ConnectionError:
+            st.error("❌ 无法连接到后端，请确保后端服务已启动")
+        except Exception as e:
+            st.error(f"❌ 发生错误: {str(e)}")

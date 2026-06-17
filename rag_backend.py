@@ -1,5 +1,13 @@
 import os
-from fastapi import FastAPI
+# 新增读取和写入
+from fastapi import FastAPI,UploadFile,File
+# 高级文件操作,可以复制、移动、复制整个目录、删除整个目录
+import shutil
+# 生成唯一标识符，反正被覆盖
+import uuid
+# 临时文件(自动删除)
+import tempfile
+from pypdf import PdfReader
 # 支持流式输出
 from fastapi.responses import StreamingResponse
 # 导入 CORS 中间件（用于处理跨域请求）
@@ -38,6 +46,75 @@ app.add_middleware(
 retriever = None    # 索引器
 rag_chain = None    # RAG链
 prompt = None       # 提示词
+# 存储不同会话的向量库
+session_vectorstores = {}
+# 原来默认使用知识库
+default_vectorstore = None
+llm = None
+
+
+def extract_text_from_pdf(pdf_path):
+    """从PDF中提取文本"""
+    try:
+        reader = PdfReader(pdf_path)
+        # 提取到的文本
+        text = ""
+        # 提取每一页的文本
+        for page in reader.pages:
+            page_text =  page.extract_text()
+            if page_text:
+                # 每一页的文本用空行分割
+                text += page_text + "\n"
+        return text
+    except Exception as e:
+        print(f'PDF读取失败:{e}')
+        return None
+
+def create_vectorstore_from_text(text, session_id, embeddings):
+    """从文本中创建向量库"""
+    # 创建文档对象,metadata表示文件的标签
+    doc = Document(page_content=text,metadata={'source':f'session_{session_id}'})
+
+    # 分割文本(按markdown标题+递归分割)
+    headers_to_split_on = [
+        ('#', 'h1'),
+        ('##', 'h2'),
+        ('###', 'h3'),
+    ]
+    markdown_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on)
+    # 按markdown的格式切割后的文本
+    header_splits = markdown_splitter.split_text(doc.page_content)
+
+    # 递归切割
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=800,
+        chunk_overlap=150,
+    )
+
+    chunks = []
+    for split in header_splits:
+        # 对每个按markdown格式分割的文本块都递归分割
+        smaller_chunks = text_splitter.split_documents([split])
+        chunks.extend(smaller_chunks)
+
+    # 如果是纯文本则直接用递归分割
+    if not chunks:
+        # 这里要传入文本对象列表
+        chunks = text_splitter.split_documents([doc])
+    print(f"   文本分割完成，共 {len(chunks)} 个块")
+
+    # 创建向量库(使用临时文件夹)
+    persist_dir = f"./chroma_db_{session_id}"
+    vectorstore = Chroma.from_documents(
+        documents=chunks,       # 文本
+        embedding=embeddings,      # 向量转换器
+        persist_directory=persist_dir       # 存储地址
+    )
+
+    print(f"   ✅ 向量库创建完成，共 {vectorstore._collection.count()} 个向量")
+    # 返回向量对象和存储地址
+    return vectorstore, persist_dir
+
 
 class LocalEmbeddings(Embeddings):
     """本地嵌入模型包装器"""
@@ -59,7 +136,7 @@ class LocalEmbeddings(Embeddings):
 
 def init_rag_system():
     """初始化 RAG 系统：加载知识库、创建向量库、构建 RAG 链"""
-    global retriever, rag_chain, prompt
+    global retriever, rag_chain, prompt, llm
 
     print("=" * 60)
     print("🚀 正在初始化 RAG 系统...")
@@ -198,10 +275,12 @@ def format_history(history: list) -> str:
 
 # 把 lifespan 挂到 app 上（修改之前的 app 定义）
 app = FastAPI(title="真正的 RAG 后端", lifespan=lifespan)
+from typing import  Optional
 # 定义请求格式
 class AskRequest(BaseModel):
     text:str
     history:list = []
+    session_id: Optional[str] = None  # 用于指定哪一个知识库(PDF文件)
 
 # 定义相应格式
 class AskResponse(BaseModel):
@@ -237,52 +316,136 @@ await和异步函数共同使用，await的地方会先挂起程序，
 """
 # 流式输出
 @app.post("/ask_stream")
-async def ask_stream(request:AskRequest):
-    """流式RAG问答接口"""
-    # 声明两个全局变量
-    global rag_chain,retriever
+async def ask_stream(request: AskRequest):
+    """流式RAG问答接口（支持多知识库）"""
+    global rag_chain, retriever, llm, prompt
 
+    # 1. 系统初始化检查
     if rag_chain is None:
-        # 如果系统未初始化，返回错误
         async def error_generator():
-            # yield生成器的关键字,函数暂停并保存状态,下次调用时从暂停处继续执行
             yield "⚠️ RAG 系统尚未初始化，请稍后再试"
-        # 返回流式响应,media_type表示
-        # 第一个参数为一个生成器,StreamingResponse会迭代该生成器
-        # 每次yield一个数据块就立即发给客户端
+
         return StreamingResponse(error_generator(), media_type="text/plain")
 
-    # 格式化对话历史
+    # 2. 确定使用哪个向量库，动态创建检索器
+    active_retriever = None
+
+    if request.session_id and request.session_id in session_vectorstores:
+        # 使用上传的 PDF 知识库
+        vectorstore = session_vectorstores[request.session_id]["vectorstore"]
+        active_retriever = vectorstore.as_retriever(search_kwargs={'k': 3})
+        print(f"📚 使用上传知识库: {session_vectorstores[request.session_id]['filename']}")
+    else:
+        # 使用默认知识库
+        active_retriever = retriever
+        print("📚 使用默认知识库: knowledge.txt")
+
+    # 3. 格式化对话历史（只取最近20条）
     def format_history(history):
         if not history:
             return "暂无对话历史"
         formatted = []
         for msg in history:
             if msg["role"] == "user":
-                formatted.append(f"用户:{msg['content']}")
-            elif  msg["role"] == "assistant":
-                formatted.append(f"助手:{msg['content']}")
-
+                formatted.append(f"用户：{msg['content']}")
+            elif msg["role"] == "assistant":
+                formatted.append(f"助手：{msg['content']}")
         return "\n".join(formatted)
 
-    # ✅ 在这里截取最近的 20 条历史(10轮对话)
-    recent_history = format_history(request.history)[-20:]
-    # 产生正常的RAG响应流
+    recent_history = format_history(request.history[-20:] if request.history else [])
+
+    # 4. 构建动态 RAG 链（使用当前激活的检索器）
+    def format_docs(docs):
+        return '\n\n---\n\n'.join(doc.page_content for doc in docs)
+
+    # 动态构建链
+    dynamic_chain = (
+            {
+                "knowledge": (lambda x: x.get("question", "")) | active_retriever | format_docs,
+                "question": lambda x: x.get("question", ""),
+                "chat_history": lambda x: x.get("chat_history", "暂无对话历史")
+            }
+            | prompt
+            | llm
+            | StrOutputParser()
+    )
+
+    # 5. 生成流式响应
     async def generate():
         try:
-            async for chunk in rag_chain.astream({
-                "question":request.text,
-                "history":recent_history   # 使用传入的历史对话
+            async for chunk in dynamic_chain.astream({
+                "question": request.text,
+                "chat_history": recent_history
             }):
-                # 每次输出一个chunk记住当前状态,下次从下一个chunk输出
                 yield chunk
         except Exception as e:
             yield f"❌ 出错了: {str(e)}"
 
-    # 返回一个FastAPI响应对象，是一个流式响应，数据来源是generate()这个生成器
-    return StreamingResponse(generate(),media_type="text/pain")
+    return StreamingResponse(generate(), media_type="text/plain")
 
+# 添加上传PDF的接口
+@app.post("/upload_pdf")
+# 这里file是UploadFile对象,File(...)表示从请求中获取文件
+async def upload_pdf(file: UploadFile = File(...)):
+    """
+       上传 PDF 文件，创建独立的向量库
+    """
+    # 1. 生成唯一的 session_id
+    # uuid4表示版本4按随机数生成
+    session_id = str(uuid.uuid4())
 
-@app.get("/health")
-def health():
-    return {"status":"ok"}
+    # 2. 保存临时文件
+    # 创建一个临时目录
+    temp_dir = tempfile.mkdtemp()
+    # os.path.join表示拼接路径,将临时文件夹路径和文件名拼起来
+    temp_path = os.path.join(temp_dir, file.filename)
+
+    # 使用with语句会自动关闭文件
+    # 写入且是二进制的模式
+    with open(temp_path, "wb") as f:
+        # 这里需要等文件读取完成
+        # file是UploadFile对象
+        content = await file.read()
+        # 将读取到的内容写入临时文件
+        f.write(content)
+
+    print(f"📄 收到 PDF: {file.filename}, session: {session_id}")
+
+    # 3. 提取文本
+    # 从PDF文件中提取文本
+    text = extract_text_from_pdf(temp_path)
+    if not text:
+        return {"status": "error", "message": "无法提取 PDF 文本，请确认文件不是扫描件"}
+
+    print(f"   文本长度: {len(text)} 个字符")
+
+    # 4. 创建向量库
+    try:
+        embeddings = LocalEmbeddings()
+        # 提取向量库和文件路径
+        vectorstore, persist_dir = create_vectorstore_from_text(text, session_id, embeddings)
+
+        # 5. 存储到全局字典
+        session_vectorstores[session_id] = {
+            # 向量库
+            "vectorstore": vectorstore,
+            # 文件名
+            "filename": file.filename,
+            # 文件路径
+            "persist_dir": persist_dir
+        }
+
+        # 6. 清理临时文件
+        os.remove(temp_path)
+        os.rmdir(temp_dir)
+
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "filename": file.filename,
+            # chunk文本数
+            "chunk_count": vectorstore._collection.count()
+        }
+
+    except Exception as e:
+        return {"status": "error", "message": f"向量库创建失败: {str(e)}"}
